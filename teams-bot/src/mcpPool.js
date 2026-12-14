@@ -60,11 +60,24 @@ export class McpPool {
     const listResp = await client.listTools();
     const instructions = client.getInstructions?.() || "";
 
+    // Preload the HANA SQL & custom B1 rules guide once per role session
+    let hanaGuide = "";
+    try {
+      const guideResp = await client.callTool({ name: "get_hana_sql_guide", arguments: {} });
+      hanaGuide = (guideResp.content || [])
+        .map((c) => (c.type === "text" ? c.text : ""))
+        .join("\n")
+        .trim();
+    } catch {
+      // Ignore if tool unavailable
+    }
+
     return {
       client,
       transport,
       tools: listResp.tools || [],
       instructions,
+      hanaGuide,
     };
   }
 

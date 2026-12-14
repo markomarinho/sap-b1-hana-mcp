@@ -123,6 +123,7 @@ export class GeminiSapAgent {
       "Once run_query returns the rows needed to answer the user's question, stop calling tools immediately and present the formatted answer.",
       "If a table or column is blocked by the user's role, politely explain that their role does not have access to that data.",
       session.instructions ? `\nMCP Server Instructions:\n${session.instructions}` : "",
+      session.hanaGuide ? `\nSAP HANA & B1 Query Guide (ALWAYS FOLLOW):\n${session.hanaGuide}` : "",
     ]
       .filter(Boolean)
       .join("\n");
