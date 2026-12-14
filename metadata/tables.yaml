@@ -1,0 +1,422 @@
+# Curated SAP Business One (SAP B1) Table Dictionary
+# Contributors: You can add or improve tables, columns, and notes here without writing any Rust!
+# Fields:
+#   name: Exact SAP B1 table name (uppercase)
+#   module: Business module (Sales, Purchasing, Business Partners, Inventory, Finance, Banking, System)
+#   description: Plain-English description of what the table stores
+#   doc_type: Optional header/lines/master/system classification
+#   primary_key: Primary key column(s)
+#   notes: SAP B1 gotchas (e.g., CANCELED flag, CardType values)
+#   key_columns: Most commonly queried columns with descriptions
+
+tables:
+  # ==================== SALES (A/R) ====================
+  - name: OINV
+    module: Sales
+    doc_type: header
+    description: A/R Invoices (Customer Invoices) header table
+    primary_key: [DocEntry]
+    notes: >
+      Always filter "CANCELED" = 'N' unless explicitly analyzing canceled invoices.
+      Use DocEntry (not DocNum) when joining to INV1.
+      For net sales revenue, subtract A/R Credit Memos (ORIN).
+    key_columns:
+      DocEntry: Internal primary key used for joins
+      DocNum: User-facing invoice number
+      DocDate: Posting date
+      DocDueDate: Due date
+      CardCode: Customer code (joins to OCRD.CardCode)
+      CardName: Customer name
+      DocStatus: Document status ('O' = Open, 'C' = Closed)
+      CANCELED: Cancellation flag ('N' = Active, 'Y' = Canceled, 'C' = Cancellation Doc)
+      DocTotal: Total invoice amount in local currency (including tax)
+      VatSum: Total tax amount
+      PaidToDate: Amount paid so far
+      SlpCode: Sales employee code (joins to OSLP.SlpCode)
+      DocCur: Document currency
+
+  - name: INV1
+    module: Sales
+    doc_type: lines
+    description: A/R Invoices line items
+    primary_key: [DocEntry, LineNum]
+    notes: Join to OINV on "DocEntry". LineTotal is net line amount before tax in local currency.
+    key_columns:
+      DocEntry: Foreign key to OINV.DocEntry
+      LineNum: Line number (0-based)
+      ItemCode: Item code (joins to OITM.ItemCode)
+      Dscription: Item/service description
+      Quantity: Quantity invoiced
+      Price: Unit price after discount
+      LineTotal: Net line total in local currency
+      GTotal: Gross line total (including tax)
+      WhsCode: Warehouse code (joins to OWHS.WhsCode)
+      SlpCode: Line-level sales employee code
+      GrssProfit: Gross profit on the line
+
+  - name: ORIN
+    module: Sales
+    doc_type: header
+    description: A/R Credit Memos header table
+    primary_key: [DocEntry]
+    notes: >
+      Always filter "CANCELED" = 'N'. Subtract ORIN totals from OINV totals when computing net sales.
+    key_columns:
+      DocEntry: Internal primary key
+      DocNum: Credit memo number
+      DocDate: Posting date
+      CardCode: Customer code (OCRD.CardCode)
+      CardName: Customer name
+      DocStatus: "'O' = Open, 'C' = Closed"
+      CANCELED: "'N' = Active, 'Y' = Canceled"
+      DocTotal: Credit memo total in local currency
+      VatSum: Tax total
+      SlpCode: Sales employee code
+
+  - name: RIN1
+    module: Sales
+    doc_type: lines
+    description: A/R Credit Memos line items
+    primary_key: [DocEntry, LineNum]
+    notes: Join to ORIN on "DocEntry".
+    key_columns:
+      DocEntry: Foreign key to ORIN.DocEntry
+      LineNum: Line number
+      ItemCode: Item code
+      Dscription: Description
+      Quantity: Credited quantity
+      LineTotal: Net line total in local currency
+      WhsCode: Warehouse code
+
+  - name: ORDR
+    module: Sales
+    doc_type: header
+    description: Sales Orders header table
+    primary_key: [DocEntry]
+    notes: Filter "CANCELED" = 'N'. Open backlog is where "DocStatus" = 'O'.
+    key_columns:
+      DocEntry: Internal primary key
+      DocNum: Sales order number
+      DocDate: Posting date
+      DocDueDate: Requested delivery date
+      CardCode: Customer code
+      CardName: Customer name
+      DocStatus: "'O' = Open, 'C' = Closed"
+      CANCELED: "'N' = Active, 'Y' = Canceled"
+      DocTotal: Order total
+      SlpCode: Sales employee code
+
+  - name: RDR1
+    module: Sales
+    doc_type: lines
+    description: Sales Orders line items
+    primary_key: [DocEntry, LineNum]
+    notes: OpenQty shows remaining undelivered quantity. LineStatus = 'O' for open lines.
+    key_columns:
+      DocEntry: Foreign key to ORDR.DocEntry
+      LineNum: Line number
+      ItemCode: Item code
+      Dscription: Description
+      Quantity: Ordered quantity
+      OpenQty: Remaining open (undelivered) quantity
+      Price: Unit price
+      LineTotal: Line total
+      LineStatus: "'O' = Open, 'C' = Closed"
+      WhsCode: Warehouse code
+
+  - name: ODLN
+    module: Sales
+    doc_type: header
+    description: Deliveries (Delivery Notes) header table
+    primary_key: [DocEntry]
+    notes: Filter "CANCELED" = 'N'.
+    key_columns:
+      DocEntry: Internal primary key
+      DocNum: Delivery number
+      DocDate: Delivery posting date
+      CardCode: Customer code
+      CardName: Customer name
+      DocStatus: "'O' = Open, 'C' = Closed"
+      CANCELED: "'N' = Active, 'Y' = Canceled"
+      DocTotal: Delivery total
+
+  - name: DLN1
+    module: Sales
+    doc_type: lines
+    description: Deliveries line items
+    primary_key: [DocEntry, LineNum]
+    key_columns:
+      DocEntry: Foreign key to ODLN.DocEntry
+      LineNum: Line number
+      ItemCode: Item code
+      Quantity: Delivered quantity
+      LineTotal: Line total
+      BaseEntry: Source document DocEntry (e.g., ORDR.DocEntry when BaseType = 17)
+      BaseType: Source object type (17 = Sales Order)
+
+  - name: OQUT
+    module: Sales
+    doc_type: header
+    description: Sales Quotations header table
+    primary_key: [DocEntry]
+    key_columns:
+      DocEntry: Internal primary key
+      DocNum: Quotation number
+      DocDate: Posting date
+      DocDueDate: Valid until date
+      CardCode: Customer/Lead code
+      CardName: Customer/Lead name
+      DocStatus: "'O' = Open, 'C' = Closed"
+      CANCELED: "'N' = Active, 'Y' = Canceled"
+      DocTotal: Quotation total
+
+  - name: OSLP
+    module: Sales
+    doc_type: master
+    description: Sales Employees / Buyers master table
+    primary_key: [SlpCode]
+    key_columns:
+      SlpCode: Sales employee code
+      SlpName: Sales employee name
+      Active: "'Y' = Active, 'N' = Inactive"
+
+  # ==================== PURCHASING (A/P) ====================
+  - name: OPOR
+    module: Purchasing
+    doc_type: header
+    description: Purchase Orders header table
+    primary_key: [DocEntry]
+    notes: Filter "CANCELED" = 'N'. Open POs have "DocStatus" = 'O'.
+    key_columns:
+      DocEntry: Internal primary key
+      DocNum: Purchase order number
+      DocDate: Posting date
+      DocDueDate: Expected delivery date
+      CardCode: Vendor code (OCRD.CardCode where CardType = 'S')
+      CardName: Vendor name
+      DocStatus: "'O' = Open, 'C' = Closed"
+      CANCELED: "'N' = Active, 'Y' = Canceled"
+      DocTotal: PO total
+
+  - name: POR1
+    module: Purchasing
+    doc_type: lines
+    description: Purchase Orders line items
+    primary_key: [DocEntry, LineNum]
+    key_columns:
+      DocEntry: Foreign key to OPOR.DocEntry
+      LineNum: Line number
+      ItemCode: Item code
+      Dscription: Description
+      Quantity: Ordered quantity
+      OpenQty: Open quantity not yet received
+      Price: Unit price
+      LineTotal: Line total
+      WhsCode: Destination warehouse
+
+  - name: OPCH
+    module: Purchasing
+    doc_type: header
+    description: A/P Invoices (Vendor Invoices) header table
+    primary_key: [DocEntry]
+    notes: Filter "CANCELED" = 'N'. Subtract A/P Credit Memos (ORPC) for net purchases.
+    key_columns:
+      DocEntry: Internal primary key
+      DocNum: A/P invoice number
+      DocDate: Posting date
+      DocDueDate: Due date
+      CardCode: Vendor code
+      CardName: Vendor name
+      DocStatus: "'O' = Open, 'C' = Closed"
+      CANCELED: "'N' = Active, 'Y' = Canceled"
+      DocTotal: Invoice total
+      PaidToDate: Amount paid
+
+  - name: PCH1
+    module: Purchasing
+    doc_type: lines
+    description: A/P Invoices line items
+    primary_key: [DocEntry, LineNum]
+    key_columns:
+      DocEntry: Foreign key to OPCH.DocEntry
+      LineNum: Line number
+      ItemCode: Item code
+      Dscription: Description
+      Quantity: Quantity
+      Price: Unit price
+      LineTotal: Net line total
+      AcctCode: G/L Account code
+
+  # ==================== BUSINESS PARTNERS ====================
+  - name: OCRD
+    module: Business Partners
+    doc_type: master
+    description: Business Partners master data (Customers, Vendors, Leads)
+    primary_key: [CardCode]
+    notes: >
+      CardType distinguishes partner roles: 'C' = Customer, 'S' = Supplier/Vendor, 'L' = Lead.
+      Balance is the current account balance in local currency.
+    key_columns:
+      CardCode: Unique Business Partner code
+      CardName: Business Partner name
+      CardType: "'C' = Customer, 'S' = Vendor/Supplier, 'L' = Lead"
+      GroupCode: BP Group code (joins to OCRG.GroupCode)
+      Balance: Current account balance
+      CreditLine: Credit limit
+      Currency: BP currency
+      Country: Country code
+      City: City
+      SlpCode: Default sales employee
+      validFor: "'Y' = Active, 'N' = Inactive"
+      frozenFor: "'Y' = Frozen/Inactive"
+
+  - name: OCRG
+    module: Business Partners
+    doc_type: master
+    description: Business Partner Groups
+    primary_key: [GroupCode]
+    key_columns:
+      GroupCode: Group code
+      GroupName: Group name
+      GroupType: "'C' = Customer Group, 'S' = Vendor Group"
+
+  # ==================== INVENTORY & ITEMS ====================
+  - name: OITM
+    module: Inventory
+    doc_type: master
+    description: Item Master Data
+    primary_key: [ItemCode]
+    notes: OnHand is total stock across all warehouses; use OITW for per-warehouse stock.
+    key_columns:
+      ItemCode: Unique item code
+      ItemName: Item description/name
+      ItmsGrpCod: Item group code (joins to OITB.ItmsGrpCod)
+      OnHand: Total quantity in stock across all warehouses
+      IsCommited: Total quantity committed to sales orders
+      OnOrder: Total quantity on purchase/production orders
+      AvgPrice: Moving average / item cost
+      InvntItem: "'Y' = Inventory Item"
+      SellItem: "'Y' = Sales Item"
+      PrchseItem: "'Y' = Purchase Item"
+      validFor: "'Y' = Active"
+
+  - name: OITB
+    module: Inventory
+    doc_type: master
+    description: Item Groups
+    primary_key: [ItmsGrpCod]
+    key_columns:
+      ItmsGrpCod: Item group code
+      ItmsGrpNam: Item group name
+
+  - name: OITW
+    module: Inventory
+    doc_type: master
+    description: Item Warehouse Info (stock levels and costs per warehouse)
+    primary_key: [ItemCode, WhsCode]
+    notes: Available stock = "OnHand" - "IsCommited" + "OnOrder".
+    key_columns:
+      ItemCode: Item code (joins to OITM.ItemCode)
+      WhsCode: Warehouse code (joins to OWHS.WhsCode)
+      OnHand: Quantity on hand in this warehouse
+      IsCommited: Quantity committed in this warehouse
+      OnOrder: Quantity on order for this warehouse
+      MinStock: Minimum stock level
+      AvgPrice: Warehouse item cost
+
+  - name: OWHS
+    module: Inventory
+    doc_type: master
+    description: Warehouses master table
+    primary_key: [WhsCode]
+    key_columns:
+      WhsCode: Warehouse code
+      WhsName: Warehouse name
+      Inactive: "'Y' = Inactive, 'N' = Active"
+
+  # ==================== FINANCE & BANKING ====================
+  - name: OACT
+    module: Finance
+    doc_type: master
+    description: Chart of Accounts (G/L Accounts)
+    primary_key: [AcctCode]
+    key_columns:
+      AcctCode: G/L Account code
+      AcctName: G/L Account name
+      CurrTotal: Current account balance
+      GroupMask: Account category (1=Assets, 2=Liabilities, 3=Equity, 4=Revenue, 5=COGS, 6=Expenses)
+      Postable: "'Y' = Active postable account, 'N' = Title account"
+
+  - name: OJDT
+    module: Finance
+    doc_type: header
+    description: Journal Entries header table
+    primary_key: [TransId]
+    key_columns:
+      TransId: Journal entry transaction ID (primary key)
+      RefDate: Posting date
+      DueDate: Due date
+      Memo: Journal entry remarks
+      TransType: Source object type (13=A/R Inv, 14=A/R CM, 18=A/P Inv, 24=Incoming Pmt, 30=Manual JE)
+      BaseRef: Source document number
+      LocTotal: Transaction total in local currency
+
+  - name: JDT1
+    module: Finance
+    doc_type: lines
+    description: Journal Entries line items
+    primary_key: [TransId, Line_ID]
+    notes: Join to OJDT on "TransId". For BP subledger lines, ShortName holds the CardCode.
+    key_columns:
+      TransId: Foreign key to OJDT.TransId
+      Line_ID: Line index
+      Account: G/L Account code (joins to OACT.AcctCode)
+      ShortName: G/L Account or Business Partner CardCode
+      Debit: Debit amount in local currency
+      Credit: Credit amount in local currency
+      RefDate: Posting date
+      DueDate: Due date
+      BalDueDeb: Open balance due (debit)
+      BalDueCred: Open balance due (credit)
+
+  - name: ORCT
+    module: Banking
+    doc_type: header
+    description: Incoming Payments header table
+    primary_key: [DocEntry]
+    notes: Filter "Canceled" = 'N' (note lowercase 'Canceled' in ORCT vs 'CANCELED' in marketing docs!).
+    key_columns:
+      DocEntry: Primary key
+      DocNum: Payment number
+      DocDate: Payment date
+      CardCode: Customer code
+      CardName: Customer name
+      DocTotal: Total amount received
+      Canceled: "'N' = Active, 'Y' = Canceled"
+
+  # ==================== SYSTEM / CUSTOMIZATION ====================
+  - name: CUFD
+    module: System
+    doc_type: system
+    description: User-Defined Fields (UDFs) metadata registry
+    primary_key: [TableID, FieldID]
+    notes: >
+      Query CUFD to discover custom U_ columns added to any SAP B1 table.
+      In the target table, the actual column name is 'U_' || "AliasID".
+    key_columns:
+      TableID: Target table name (e.g., 'OINV', 'OCRD', 'OITM')
+      FieldID: Internal field number
+      AliasID: Column suffix (actual column in table is "U_<AliasID>")
+      Descr: Human-readable field description
+      TypeID: Data type ('A'=Alpha, 'N'=Numeric, 'D'=Date, 'B'=Units/Totals)
+
+  - name: OUTB
+    module: System
+    doc_type: system
+    description: User-Defined Tables (UDTs) metadata registry
+    primary_key: [TableName]
+    notes: Actual table name in HANA is prefixed with '@' (e.g., "@MY_CUSTOM_TABLE").
+    key_columns:
+      TableName: Table name without '@' prefix
+      Descr: Human-readable table description
+      ObjectType: Table type (0=No Object, 1=Master Data, 3=Document)

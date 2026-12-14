@@ -1,0 +1,100 @@
+# Standard SAP Business One Join Patterns & Business Rules
+# Contributors: Add common reporting patterns here to help LLMs generate accurate HANA SQL.
+
+patterns:
+  - name: ar_invoice_with_lines_and_customer
+    description: A/R Invoices joined with line items, customer master, and item master
+    tables: [OINV, INV1, OCRD, OITM]
+    sql_snippet: |
+      SELECT
+          T0."DocNum",
+          T0."DocDate",
+          T0."CardCode",
+          T2."CardName",
+          T1."ItemCode",
+          T3."ItemName",
+          T1."Quantity",
+          T1."LineTotal"
+      FROM "OINV" T0
+      INNER JOIN "INV1" T1 ON T0."DocEntry" = T1."DocEntry"
+      INNER JOIN "OCRD" T2 ON T0."CardCode" = T2."CardCode"
+      LEFT JOIN "OITM" T3 ON T1."ItemCode" = T3."ItemCode"
+      WHERE T0."CANCELED" = 'N'
+
+  - name: net_sales_by_customer
+    description: Net sales revenue (A/R Invoices minus A/R Credit Memos) grouped by customer
+    tables: [OINV, ORIN, OCRD]
+    sql_snippet: |
+      SELECT
+          S."CardCode",
+          C."CardName",
+          SUM(S."NetAmount") AS "NetSales"
+      FROM (
+          SELECT "CardCode", ("DocTotal" - "VatSum") AS "NetAmount"
+          FROM "OINV"
+          WHERE "CANCELED" = 'N'
+          UNION ALL
+          SELECT "CardCode", -("DocTotal" - "VatSum") AS "NetAmount"
+          FROM "ORIN"
+          WHERE "CANCELED" = 'N'
+      ) S
+      INNER JOIN "OCRD" C ON S."CardCode" = C."CardCode"
+      GROUP BY S."CardCode", C."CardName"
+      ORDER BY "NetSales" DESC
+
+  - name: open_sales_order_backlog
+    description: Open sales order lines with remaining undelivered quantity and value
+    tables: [ORDR, RDR1, OITM]
+    sql_snippet: |
+      SELECT
+          T0."DocNum",
+          T0."DocDate",
+          T0."DocDueDate",
+          T0."CardCode",
+          T0."CardName",
+          T1."ItemCode",
+          T1."Dscription",
+          T1."OpenQty",
+          (T1."OpenQty" * T1."Price") AS "OpenValue"
+      FROM "ORDR" T0
+      INNER JOIN "RDR1" T1 ON T0."DocEntry" = T1."DocEntry"
+      WHERE T0."CANCELED" = 'N'
+        AND T0."DocStatus" = 'O'
+        AND T1."LineStatus" = 'O'
+
+  - name: inventory_availability_by_warehouse
+    description: Stock on hand, committed, on order, and available quantity per item and warehouse
+    tables: [OITM, OITW, OWHS]
+    sql_snippet: |
+      SELECT
+          T0."ItemCode",
+          T0."ItemName",
+          T1."WhsCode",
+          T2."WhsName",
+          T1."OnHand",
+          T1."IsCommited",
+          T1."OnOrder",
+          (T1."OnHand" - T1."IsCommited" + T1."OnOrder") AS "AvailableQty"
+      FROM "OITM" T0
+      INNER JOIN "OITW" T1 ON T0."ItemCode" = T1."ItemCode"
+      INNER JOIN "OWHS" T2 ON T1."WhsCode" = T2."WhsCode"
+      WHERE T1."OnHand" <> 0 OR T1."IsCommited" <> 0 OR T1."OnOrder" <> 0
+
+  - name: open_ar_aging
+    description: Open A/R Invoices with remaining balance due
+    tables: [OINV, OCRD]
+    sql_snippet: |
+      SELECT
+          T0."DocNum",
+          T0."CardCode",
+          T0."CardName",
+          T0."DocDate",
+          T0."DocDueDate",
+          T0."DocTotal",
+          T0."PaidToDate",
+          (T0."DocTotal" - T0."PaidToDate") AS "OpenBalance"
+      FROM "OINV" T0
+      WHERE T0."CANCELED" = 'N'
+        AND T0."DocStatus" = 'O'
+        AND (T0."DocTotal" - T0."PaidToDate") > 0
+      ORDER BY T0."DocDueDate" ASC
