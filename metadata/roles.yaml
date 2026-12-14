@@ -102,3 +102,11 @@ roles:
     denied_tables: []
     denied_columns: []
     allow_select_star: true
+
+  manager:
+    description: >
+      Management / Executive role: full read-only access across all SAP Business One modules, tables, and columns.
+    allowed_tables: []
+    denied_tables: []
+    denied_columns: []
+    allow_select_star: true

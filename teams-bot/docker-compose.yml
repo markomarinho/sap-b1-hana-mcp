@@ -11,6 +11,7 @@ services:
     environment:
       - MCP_BIN_PATH=/usr/local/bin/sap-b1-hana-mcp
       - MCP_WORKDIR=/app
+      - B1_MCP_METADATA_DIR=/app/metadata
       - USER_ROLES_FILE=/app/teams-bot/user_roles.yaml
     volumes:
       - ./user_roles.yaml:/app/teams-bot/user_roles.yaml:ro
