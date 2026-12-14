@@ -132,6 +132,10 @@ These files are embedded into the binary at compile time, and you can override o
 - *"Which items have available stock below minimum stock in Warehouse 01?"*
 - *"What custom UDFs exist on OCRD and OINV? Break down invoice totals by sales channel (`U_Channel`)."*
 
+## Microsoft Teams Bot Integration
+
+Want to expose this to your team inside **Microsoft Teams** without giving employees HANA credentials? See [`teams-bot/README.md`](teams-bot/README.md) for the included **MS Teams + Gemini API** bot with per-user role mapping (`user_roles.yaml`), Docker Compose setup, and Teams app manifest.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

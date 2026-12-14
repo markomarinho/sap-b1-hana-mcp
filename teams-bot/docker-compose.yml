@@ -1,0 +1,19 @@
+services:
+  sap-b1-teams-bot:
+    build:
+      context: ..
+      dockerfile: teams-bot/Dockerfile
+    container_name: sap-b1-teams-bot
+    restart: unless-stopped
+    env_file:
+      - ../.env
+      - ./.env
+    environment:
+      - MCP_BIN_PATH=/usr/local/bin/sap-b1-hana-mcp
+      - MCP_WORKDIR=/app
+      - USER_ROLES_FILE=/app/teams-bot/user_roles.yaml
+    volumes:
+      - ./user_roles.yaml:/app/teams-bot/user_roles.yaml:ro
+      - ../metadata:/app/metadata:ro
+    ports:
+      - "127.0.0.1:3978:3978"

@@ -1,0 +1,16 @@
+# Maps Microsoft Teams users (by email or Entra AAD Object ID) to sap-b1-hana-mcp roles.
+# Roles must match the role names defined in ../metadata/roles.yaml (sales_rep, warehouse, finance).
+# Copy this file to user_roles.yaml and customize for your organization.
+
+# If true, Teams users not listed below are denied access.
+# If false, unlisted users fall back to default_role.
+require_registered_user: true
+
+# Fallback role when require_registered_user is false (e.g., "sales_rep")
+default_role: sales_rep
+
+# Map lowercase Microsoft Teams emails (or Entra Object IDs) -> role name
+users:
+  "finance.director@example.com": finance
+  "sales.rep@example.com": sales_rep
+  "warehouse.lead@example.com": warehouse

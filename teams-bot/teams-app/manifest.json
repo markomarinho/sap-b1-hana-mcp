@@ -1,0 +1,45 @@
+{
+  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.17/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.17",
+  "version": "1.0.0",
+  "id": "{{MICROSOFT_APP_ID}}",
+  "developer": {
+    "name": "Your Organization",
+    "websiteUrl": "https://your-bot-domain.example.com",
+    "privacyUrl": "https://your-bot-domain.example.com/privacy",
+    "termsOfUseUrl": "https://your-bot-domain.example.com/terms"
+  },
+  "name": {
+    "short": "SAP B1 Assistant",
+    "full": "SAP Business One HANA AI Assistant"
+  },
+  "description": {
+    "short": "Ask SAP Business One data questions in plain language.",
+    "full": "Read-only SAP Business One on SAP HANA assistant powered by Gemini and sap-b1-hana-mcp with role-based table and column access control."
+  },
+  "icons": {
+    "color": "color.png",
+    "outline": "outline.png"
+  },
+  "accentColor": "#0070F2",
+  "bots": [
+    {
+      "botId": "{{MICROSOFT_APP_ID}}",
+      "scopes": ["personal", "team", "groupChat"],
+      "isNotificationOnly": false,
+      "supportsFiles": false,
+      "commandLists": [
+        {
+          "scopes": ["personal", "team", "groupChat"],
+          "commands": [
+            { "title": "/whoami", "description": "Show your assigned SAP B1 access role" },
+            { "title": "/reset", "description": "Clear conversation history" },
+            { "title": "/help", "description": "Show example questions and commands" }
+          ]
+        }
+      ]
+    }
+  ],
+  "permissions": ["identity", "messageTeamMembers"],
+  "validDomains": ["your-bot-domain.example.com"]
+}
