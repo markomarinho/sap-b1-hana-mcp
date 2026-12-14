@@ -111,17 +111,22 @@ tables:
     doc_type: lines
     description: Sales Orders line items
     primary_key: [DocEntry, LineNum]
-    notes: OpenQty shows remaining undelivered quantity. LineStatus = 'O' for open lines.
+    notes: OpenQty is in the order line's sales unit; OpenInvQty is in the item's inventory unit (use OpenInvQty when comparing against OITW). LineStatus = 'O' for open lines. Filter TreeType = 'N' to exclude BOM component/header duplication when calculating margins.
     key_columns:
       DocEntry: Foreign key to ORDR.DocEntry
       LineNum: Line number
       ItemCode: Item code
       Dscription: Description
-      Quantity: Ordered quantity
-      OpenQty: Remaining open (undelivered) quantity
-      Price: Unit price
+      Quantity: Ordered quantity (sales unit)
+      OpenQty: Remaining open quantity (sales unit)
+      OpenInvQty: Remaining open quantity in inventory unit (matches OITW)
+      Price: Unit price after discount
+      PriceBefDi: Unit price before discount
+      DiscPrcnt: Line discount percentage
+      GrossBuyPr: Base/gross buy price (cost) used for line margin checks
       LineTotal: Line total
       LineStatus: "'O' = Open, 'C' = Closed"
+      TreeType: "'N' = Normal item, 'S'/'A'/'P' = BOM parent, 'I' = BOM component"
       WhsCode: Warehouse code
 
   - name: ODLN
@@ -208,10 +213,13 @@ tables:
       LineNum: Line number
       ItemCode: Item code
       Dscription: Description
-      Quantity: Ordered quantity
-      OpenQty: Open quantity not yet received
+      Quantity: Ordered quantity (purchasing unit)
+      OpenQty: Open quantity not yet received (purchasing unit)
+      OpenInvQty: Open quantity in inventory unit (matches OITW.OnOrder)
+      ShipDate: Line-level expected delivery date
       Price: Unit price
       LineTotal: Line total
+      LineStatus: "'O' = Open, 'C' = Closed"
       WhsCode: Destination warehouse
 
   - name: OPCH
@@ -256,6 +264,8 @@ tables:
     notes: >
       CardType distinguishes partner roles: 'C' = Customer, 'S' = Supplier/Vendor, 'L' = Lead.
       Balance is the current account balance in local currency.
+      For truly active Business Partners, check: IFNULL("validFor",'Y') = 'Y' AND IFNULL("frozenFor",'N') <> 'Y'
+      AND ("validFrom" IS NULL OR "validFrom" <= CURRENT_DATE) AND ("validTo" IS NULL OR "validTo" >= CURRENT_DATE).
     key_columns:
       CardCode: Unique Business Partner code
       CardName: Business Partner name
@@ -266,9 +276,27 @@ tables:
       Currency: BP currency
       Country: Country code
       City: City
-      SlpCode: Default sales employee
+      SlpCode: Default sales employee (joins to OSLP.SlpCode)
+      OwnerCode: Document/BP owner employee ID (joins to OHEM.empID)
       validFor: "'Y' = Active, 'N' = Inactive"
+      validFrom: Active validity start date (nullable)
+      validTo: Active validity end date (nullable)
       frozenFor: "'Y' = Frozen/Inactive"
+
+  - name: CRD1
+    module: Business Partners
+    doc_type: lines
+    description: Business Partner Addresses (Bill-to and Ship-to addresses)
+    primary_key: [CardCode, Address, AdresType]
+    notes: AdresType = 'B' for Bill-to, 'S' for Ship-to.
+    key_columns:
+      CardCode: Foreign key to OCRD.CardCode
+      Address: Address ID / name
+      AdresType: "'B' = Bill-to, 'S' = Ship-to"
+      Street: Street address
+      ZipCode: Postal code
+      City: City
+      Country: Country code
 
   - name: OCRG
     module: Business Partners
@@ -384,7 +412,9 @@ tables:
     doc_type: header
     description: Incoming Payments header table
     primary_key: [DocEntry]
-    notes: Filter "Canceled" = 'N' (note lowercase 'Canceled' in ORCT vs 'CANCELED' in marketing docs!).
+    notes: >
+      Filter "Canceled" = 'N' (note mixed-case 'Canceled' in ORCT vs 'CANCELED' in marketing docs!).
+      ORCT has no SlpCode column; join to OCRD on "CardCode" to attribute receipts to a salesperson.
     key_columns:
       DocEntry: Primary key
       DocNum: Payment number
@@ -392,7 +422,119 @@ tables:
       CardCode: Customer code
       CardName: Customer name
       DocTotal: Total amount received
+      CashSum: Cash payment amount
+      TrsfrSum: Bank transfer amount
+      CheckSum: Check payment amount
+      CashAcct: Cash G/L account
+      TrsfrAcct: Bank transfer G/L account
       Canceled: "'N' = Active, 'Y' = Canceled"
+
+  - name: RCT1
+    module: Banking
+    doc_type: lines
+    description: Incoming Payments - Checks detail lines
+    primary_key: [DocNum, LineID]
+    notes: >
+      SAP B1 gotcha: RCT1."DocNum" is actually the foreign key to ORCT."DocEntry" (NOT ORCT."DocNum")!
+    key_columns:
+      DocNum: Foreign key to ORCT.DocEntry
+      LineID: Line number
+      DueDate: Check due date
+      CheckNum: Check number
+      BankCode: Bank code (joins to ODSC.BankCode)
+      CheckSum: Check amount
+      CheckAct: Check G/L account
+
+  - name: ODSC
+    module: Banking
+    doc_type: master
+    description: Bank Codes master table
+    primary_key: [AbsEntry]
+    key_columns:
+      BankCode: Bank code
+      BankName: Bank name
+      CountryCod: Country code
+
+  # ==================== LOGISTICS / PICK & PACK / PRODUCTION ====================
+  - name: OPKL
+    module: Inventory
+    doc_type: header
+    description: Pick Lists header table
+    primary_key: [AbsEntry]
+    notes: Uses mixed-case "Canceled" = 'N' (like ORCT, not "CANCELED").
+    key_columns:
+      AbsEntry: Pick list primary key
+      PickDate: Pick date
+      Status: "'R' = Released, 'P' = Picked, 'Y' = Partially Picked, 'C' = Closed"
+      Canceled: "'N' = Active, 'Y' = Canceled"
+      Remarks: Pick list remarks
+
+  - name: PKL1
+    module: Inventory
+    doc_type: lines
+    description: Pick Lists line items
+    primary_key: [AbsEntry, PickEntry]
+    notes: >
+      Links to Sales Orders via BaseObject = 17, OrderEntry = RDR1.DocEntry, OrderLine = RDR1.LineNum.
+      RelQtty and PickQtty are in the item's inventory unit; subtract SUM(RelQtty + PickQtty) for open pick lists
+      from OITW.OnHand to compute stock available to release.
+    key_columns:
+      AbsEntry: Foreign key to OPKL.AbsEntry
+      PickEntry: Pick list line number
+      OrderEntry: Source document DocEntry (e.g., ORDR.DocEntry when BaseObject = 17)
+      OrderLine: Source document LineNum (e.g., RDR1.LineNum)
+      BaseObject: Source object type (17 = Sales Order, 1250000001 = Inventory Transfer Request)
+      RelQtty: Released quantity (inventory unit)
+      PickQtty: Picked quantity (inventory unit)
+      PickStatus: "'R' = Released, 'P' = Picked, 'Y' = Partially Picked, 'C' = Closed"
+
+  - name: OWOR
+    module: Production
+    doc_type: header
+    description: Production Orders header table
+    primary_key: [DocEntry]
+    notes: Open production supply is Status IN ('P', 'R') with (PlannedQty - CmpltQty) > 0.
+    key_columns:
+      DocEntry: Primary key
+      DocNum: Production order number
+      ItemCode: Finished good item code (joins to OITM.ItemCode)
+      Warehouse: Destination warehouse code
+      Status: "'P' = Planned, 'R' = Released, 'L' = Closed, 'C' = Canceled"
+      PlannedQty: Planned quantity
+      CmpltQty: Completed quantity
+      DueDate: Expected completion due date
+
+  # ==================== CRM & EMPLOYEES ====================
+  - name: OCLG
+    module: CRM
+    doc_type: master
+    description: CRM Activities (calls, visits, tasks, follow-ups)
+    primary_key: [ClgCode]
+    key_columns:
+      ClgCode: Activity primary key
+      CardCode: Business Partner code (joins to OCRD.CardCode)
+      Action: "'C' = Phone Call, 'M' = Meeting, 'T' = Task, 'N' = Note, 'E' = Campaign, 'O' = Other"
+      Recontact: Activity date
+      CntctTime: Activity time (HHMM integer)
+      Closed: "'N' = Open, 'Y' = Closed"
+      AttendUser: Assigned SAP user ID
+      Notes: Activity notes/subject
+
+  - name: OHEM
+    module: System
+    doc_type: master
+    description: Employees Master Data (HR / Document Owners)
+    primary_key: [empID]
+    notes: Document and BP "OwnerCode" columns join to OHEM."empID".
+    key_columns:
+      empID: Employee ID (primary key)
+      firstName: First name
+      lastName: Last name
+      userId: Linked SAP B1 user ID (OUSR.USERID)
+      manager: Manager's empID
+      dept: Department ID
+      branch: Branch ID
+      Active: "'Y' = Active, 'N' = Inactive"
 
   # ==================== SYSTEM / CUSTOMIZATION ====================
   - name: CUFD

@@ -1,4 +1,4 @@
-use sqlparser::ast::{Expr, LimitClause, SetExpr, Statement, Value};
+use sqlparser::ast::{Expr, LimitClause, SetExpr, Statement, TopQuantity, Value};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use thiserror::Error;
@@ -67,57 +67,64 @@ pub fn validate_and_limit(raw_sql: &str, max_rows: usize) -> Result<ValidatedSql
     // Disallow SELECT ... INTO (creates tables / writes data)
     check_set_expr_safe(&query.body)?;
 
-    // Enforce max_rows via LIMIT clause (or cap existing LIMIT)
+    // Enforce max_rows: handle HANA `SELECT TOP N` (cannot combine TOP and LIMIT in SAP HANA!)
     let mut was_rewritten = false;
-    let effective_limit = match &mut query.limit_clause {
-        Some(LimitClause::LimitOffset { limit: Some(expr), .. }) => {
-            if let Some(n) = extract_usize_literal(expr) {
-                if n > max_rows {
+    let top_limit = cap_select_top(&mut query.body, max_rows, &mut was_rewritten);
+
+    let effective_limit = if let Some(top_n) = top_limit {
+        // Query already uses SELECT TOP N (capped to max_rows); do not append LIMIT
+        // because SAP HANA rejects combining TOP and LIMIT in the same SELECT.
+        top_n
+    } else {
+        match &mut query.limit_clause {
+            Some(LimitClause::LimitOffset { limit: Some(expr), .. }) => {
+                if let Some(n) = extract_usize_literal(expr) {
+                    if n > max_rows {
+                        *expr = Expr::value(Value::Number(max_rows.to_string(), false));
+                        was_rewritten = true;
+                        max_rows
+                    } else {
+                        n
+                    }
+                } else {
                     *expr = Expr::value(Value::Number(max_rows.to_string(), false));
                     was_rewritten = true;
                     max_rows
-                } else {
-                    n
                 }
-            } else {
-                // Non-literal LIMIT expression: replace with safe cap
-                *expr = Expr::value(Value::Number(max_rows.to_string(), false));
+            }
+            Some(LimitClause::LimitOffset { limit: None, .. }) => {
+                query.limit_clause = Some(LimitClause::LimitOffset {
+                    limit: Some(Expr::value(Value::Number(max_rows.to_string(), false))),
+                    offset: None,
+                    limit_by: vec![],
+                });
                 was_rewritten = true;
                 max_rows
             }
-        }
-        Some(LimitClause::LimitOffset { limit: None, .. }) => {
-            query.limit_clause = Some(LimitClause::LimitOffset {
-                limit: Some(Expr::value(Value::Number(max_rows.to_string(), false))),
-                offset: None,
-                limit_by: vec![],
-            });
-            was_rewritten = true;
-            max_rows
-        }
-        Some(LimitClause::OffsetCommaLimit { limit, .. }) => {
-            if let Some(n) = extract_usize_literal(limit) {
-                if n > max_rows {
+            Some(LimitClause::OffsetCommaLimit { limit, .. }) => {
+                if let Some(n) = extract_usize_literal(limit) {
+                    if n > max_rows {
+                        *limit = Expr::value(Value::Number(max_rows.to_string(), false));
+                        was_rewritten = true;
+                        max_rows
+                    } else {
+                        n
+                    }
+                } else {
                     *limit = Expr::value(Value::Number(max_rows.to_string(), false));
                     was_rewritten = true;
                     max_rows
-                } else {
-                    n
                 }
-            } else {
-                *limit = Expr::value(Value::Number(max_rows.to_string(), false));
+            }
+            None => {
+                query.limit_clause = Some(LimitClause::LimitOffset {
+                    limit: Some(Expr::value(Value::Number(max_rows.to_string(), false))),
+                    offset: None,
+                    limit_by: vec![],
+                });
                 was_rewritten = true;
                 max_rows
             }
-        }
-        None => {
-            query.limit_clause = Some(LimitClause::LimitOffset {
-                limit: Some(Expr::value(Value::Number(max_rows.to_string(), false))),
-                offset: None,
-                limit_by: vec![],
-            });
-            was_rewritten = true;
-            max_rows
         }
     };
 
@@ -132,6 +139,41 @@ pub fn validate_and_limit(raw_sql: &str, max_rows: usize) -> Result<ValidatedSql
         limit_applied: effective_limit,
         was_rewritten,
     })
+}
+
+fn cap_select_top(body: &mut SetExpr, max_rows: usize, was_rewritten: &mut bool) -> Option<usize> {
+    if let SetExpr::Select(select) = body {
+        if let Some(top) = &mut select.top {
+            if let Some(qty) = &mut top.quantity {
+                match qty {
+                    TopQuantity::Constant(n) => {
+                        let n_usize = *n as usize;
+                        if n_usize > max_rows {
+                            *n = max_rows as u64;
+                            *was_rewritten = true;
+                            return Some(max_rows);
+                        }
+                        return Some(n_usize);
+                    }
+                    TopQuantity::Expr(expr) => {
+                        if let Some(n) = extract_usize_literal(expr) {
+                            if n > max_rows {
+                                *expr = Expr::value(Value::Number(max_rows.to_string(), false));
+                                *was_rewritten = true;
+                                return Some(max_rows);
+                            }
+                            return Some(n);
+                        } else {
+                            *expr = Expr::value(Value::Number(max_rows.to_string(), false));
+                            *was_rewritten = true;
+                            return Some(max_rows);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn check_set_expr_safe(body: &SetExpr) -> Result<(), SqlGuardError> {
@@ -233,5 +275,28 @@ mod tests {
     fn blocks_multi_statement_injection() {
         let sql = r#"SELECT 1 FROM "OINV"; DROP TABLE "OINV""#;
         assert!(validate_and_limit(sql, 100).is_err());
+    }
+
+    #[test]
+    fn handles_hana_select_top_without_appending_limit() {
+        let res =
+            validate_and_limit(r#"SELECT TOP 25 "DocNum" FROM "ORCT" WHERE "Canceled" = 'N'"#, 200)
+                .unwrap();
+        assert!(!res.was_rewritten);
+        assert_eq!(res.limit_applied, 25);
+        assert!(!res.sql.to_uppercase().contains("LIMIT"));
+
+        let capped =
+            validate_and_limit(r#"SELECT TOP 5000 "DocNum" FROM "ORCT""#, 200).unwrap();
+        assert!(capped.was_rewritten);
+        assert_eq!(capped.limit_applied, 200);
+        assert!(capped.sql.contains("TOP 200"));
+        assert!(!capped.sql.to_uppercase().contains("LIMIT"));
+    }
+
+    #[test]
+    fn blocks_comment_obfuscated_writes() {
+        assert!(validate_and_limit(r#"/* benign */ DELETE FROM "OCRD""#, 100).is_err());
+        assert!(validate_and_limit("SELECT 1 FROM \"OINV\"; -- comment\nDROP TABLE \"OINV\"", 100).is_err());
     }
 }

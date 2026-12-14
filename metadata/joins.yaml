@@ -98,3 +98,160 @@ patterns:
         AND T0."DocStatus" = 'O'
         AND (T0."DocTotal" - T0."PaidToDate") > 0
       ORDER BY T0."DocDueDate" ASC
+
+  - name: overdue_ar_subledger_jdt1
+    description: True overdue customer receivables from the G/L subledger (JDT1 + OJDT)
+    tables: [JDT1, OJDT, OCRD]
+    sql_snippet: |
+      SELECT
+          J."ShortName" AS "CardCode",
+          C."CardName",
+          SUM(J."BalDueDeb") AS "OverdueBalance"
+      FROM "JDT1" J
+      INNER JOIN "OJDT" H ON J."TransId" = H."TransId"
+      INNER JOIN "OCRD" C ON J."ShortName" = C."CardCode"
+      WHERE C."CardType" = 'C'
+        AND J."BalDueDeb" > 0
+        AND H."DueDate" < CURRENT_DATE
+      GROUP BY J."ShortName", C."CardName"
+      ORDER BY "OverdueBalance" DESC
+
+  - name: mtd_and_today_net_sales
+    description: Today and Month-to-Date net sales (A/R Invoices minus Credit Memos) using HANA date functions
+    tables: [OINV, ORIN]
+    sql_snippet: |
+      SELECT
+          IFNULL(SUM(CASE WHEN T."DocDate" = CURRENT_DATE THEN T."Amount" END), 0) AS "SalesToday",
+          IFNULL(SUM(CASE WHEN T."DocDate" >= ADD_DAYS(LAST_DAY(ADD_MONTHS(CURRENT_DATE, -1)), 1) THEN T."Amount" END), 0) AS "SalesMTD"
+      FROM (
+          SELECT "DocDate", ("DocTotal" - "VatSum") AS "Amount"
+          FROM "OINV"
+          WHERE "CANCELED" = 'N'
+          UNION ALL
+          SELECT "DocDate", -("DocTotal" - "VatSum") AS "Amount"
+          FROM "ORIN"
+          WHERE "CANCELED" = 'N'
+      ) T
+
+  - name: inactive_customers_60_days
+    description: Active customers (respecting validFor, frozenFor, validFrom/validTo) with no invoices in the last 60 days
+    tables: [OCRD, OINV]
+    sql_snippet: |
+      SELECT
+          T0."CardCode",
+          T0."CardName",
+          T0."SlpCode",
+          T0."Balance"
+      FROM "OCRD" T0
+      WHERE T0."CardType" = 'C'
+        AND IFNULL(T0."validFor", 'Y') = 'Y'
+        AND IFNULL(T0."frozenFor", 'N') <> 'Y'
+        AND (T0."validFrom" IS NULL OR T0."validFrom" <= CURRENT_DATE)
+        AND (T0."validTo" IS NULL OR T0."validTo" >= CURRENT_DATE)
+        AND T0."CardCode" NOT IN (
+            SELECT "CardCode"
+            FROM "OINV"
+            WHERE "CANCELED" = 'N'
+              AND "DocDate" >= ADD_DAYS(CURRENT_DATE, -60)
+        )
+      ORDER BY T0."CardName" ASC
+
+  - name: incoming_supply_po_and_production
+    description: Expected incoming inventory per warehouse from open Purchase Orders (OpenInvQty) and open Production Orders
+    tables: [OPOR, POR1, OWOR]
+    sql_snippet: |
+      SELECT
+          'PO' AS "Kind",
+          H."DocNum",
+          L."ItemCode",
+          L."WhsCode" AS "Warehouse",
+          H."CardName" AS "Supplier",
+          COALESCE(L."ShipDate", H."DocDueDate") AS "DueDate",
+          L."OpenInvQty" AS "Quantity"
+      FROM "POR1" L
+      INNER JOIN "OPOR" H ON H."DocEntry" = L."DocEntry"
+      WHERE L."LineStatus" = 'O'
+        AND H."CANCELED" = 'N'
+        AND L."OpenInvQty" > 0
+      UNION ALL
+      SELECT
+          'Production' AS "Kind",
+          P."DocNum",
+          P."ItemCode",
+          P."Warehouse",
+          NULL AS "Supplier",
+          P."DueDate",
+          (P."PlannedQty" - P."CmpltQty") AS "Quantity"
+      FROM "OWOR" P
+      WHERE P."Status" IN ('P', 'R')
+        AND P."PlannedQty" > P."CmpltQty"
+      ORDER BY "DueDate" ASC
+
+  - name: picklist_available_to_release
+    description: Stock available to release to Pick Lists (OITW.OnHand minus open pick list Released + Picked quantities)
+    tables: [OITW, OPKL, PKL1, RDR1]
+    sql_snippet: |
+      SELECT
+          W."ItemCode",
+          W."WhsCode",
+          W."OnHand",
+          IFNULL(RES."Reserved", 0) AS "HeldByPickLists",
+          (W."OnHand" - IFNULL(RES."Reserved", 0)) AS "AvailableToRelease"
+      FROM "OITW" W
+      LEFT JOIN (
+          SELECT
+              R2."ItemCode",
+              R2."WhsCode",
+              SUM(L."RelQtty" + L."PickQtty") AS "Reserved"
+          FROM "PKL1" L
+          INNER JOIN "OPKL" H ON H."AbsEntry" = L."AbsEntry"
+          INNER JOIN "RDR1" R2 ON R2."DocEntry" = L."OrderEntry" AND R2."LineNum" = L."OrderLine"
+          WHERE L."BaseObject" = 17
+            AND H."Canceled" = 'N'
+            AND L."PickStatus" IN ('R', 'P', 'Y')
+          GROUP BY R2."ItemCode", R2."WhsCode"
+      ) RES ON RES."ItemCode" = W."ItemCode" AND RES."WhsCode" = W."WhsCode"
+      WHERE W."OnHand" > 0
+
+  - name: incoming_payments_by_salesperson
+    description: Incoming payments breakdown (cash, transfer, checks) attributed to customer salesperson via OCRD
+    tables: [ORCT, OCRD, OSLP]
+    sql_snippet: |
+      SELECT
+          T0."DocNum",
+          T0."DocDate",
+          T0."CardCode",
+          T0."CardName",
+          S."SlpName",
+          T0."DocTotal",
+          T0."CashSum",
+          T0."TrsfrSum",
+          T0."CheckSum"
+      FROM "ORCT" T0
+      INNER JOIN "OCRD" T1 ON T0."CardCode" = T1."CardCode"
+      LEFT JOIN "OSLP" S ON T1."SlpCode" = S."SlpCode"
+      WHERE T0."Canceled" = 'N'
+      ORDER BY T0."DocDate" DESC, T0."DocNum" DESC
+
+  - name: sales_order_line_margin
+    description: Gross margin percentage per sales order line (excluding BOM components and non-inventory items)
+    tables: [ORDR, RDR1, OITM]
+    sql_snippet: |
+      SELECT
+          H."DocNum",
+          H."CardName",
+          L."ItemCode",
+          L."Dscription",
+          L."Quantity",
+          L."LineTotal",
+          (L."GrossBuyPr" * L."Quantity") AS "CostTotal",
+          CASE
+              WHEN L."LineTotal" <= 0 THEN 0
+              ELSE ROUND(((L."LineTotal" - (L."GrossBuyPr" * L."Quantity")) / L."LineTotal") * 100, 2)
+          END AS "MarginPct"
+      FROM "ORDR" H
+      INNER JOIN "RDR1" L ON H."DocEntry" = L."DocEntry"
+      INNER JOIN "OITM" I ON L."ItemCode" = I."ItemCode"
+      WHERE H."CANCELED" = 'N'
+        AND I."InvntItem" = 'Y'
+        AND L."TreeType" = 'N'
