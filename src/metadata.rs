@@ -7,6 +7,7 @@ use std::path::Path;
 const EMBEDDED_TABLES_YAML: &str = include_str!("../metadata/tables.yaml");
 const EMBEDDED_JOINS_YAML: &str = include_str!("../metadata/joins.yaml");
 const EMBEDDED_HANA_GUIDE_MD: &str = include_str!("../metadata/hana_sql_guide.md");
+const EMBEDDED_ROLES_YAML: &str = include_str!("../metadata/roles.yaml");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TablesFile {
@@ -42,10 +43,64 @@ pub struct JoinPattern {
     pub sql_snippet: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolesFile {
+    pub roles: BTreeMap<String, RolePolicy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolePolicy {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub allowed_tables: Vec<String>,
+    #[serde(default)]
+    pub denied_tables: Vec<String>,
+    #[serde(default)]
+    pub denied_columns: Vec<String>,
+    #[serde(default = "default_true")]
+    pub allow_select_star: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl RolePolicy {
+    pub fn is_table_allowed(&self, table: &str) -> bool {
+        let upper = table.trim().to_uppercase();
+        if self
+            .denied_tables
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&upper))
+        {
+            return false;
+        }
+        if self.allowed_tables.is_empty() {
+            return true;
+        }
+        self.allowed_tables
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&upper))
+    }
+
+    pub fn is_column_denied(&self, col: &str) -> bool {
+        let trimmed = col.trim();
+        self.denied_columns
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(trimmed))
+    }
+
+    pub fn allows_wildcard(&self) -> bool {
+        self.allow_select_star && self.denied_columns.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct B1Metadata {
     tables: BTreeMap<String, TableMetadata>,
     joins: Vec<JoinPattern>,
+    roles: BTreeMap<String, RolePolicy>,
     hana_sql_guide: String,
 }
 
@@ -64,6 +119,10 @@ impl B1Metadata {
         let mut joins = embedded_joins.patterns;
 
         let mut hana_sql_guide = EMBEDDED_HANA_GUIDE_MD.to_string();
+
+        let embedded_roles: RolesFile = serde_yaml::from_str(EMBEDDED_ROLES_YAML)
+            .context("Failed to parse embedded metadata/roles.yaml")?;
+        let mut roles = embedded_roles.roles;
 
         if let Some(dir) = external_dir {
             let ext_tables_path = dir.join("tables.yaml");
@@ -102,13 +161,35 @@ impl B1Metadata {
                     format!("Failed to read external guide: {}", ext_guide_path.display())
                 })?;
             }
+
+            let ext_roles_path = dir.join("roles.yaml");
+            if ext_roles_path.exists() {
+                let raw = fs::read_to_string(&ext_roles_path).with_context(|| {
+                    format!("Failed to read external roles file: {}", ext_roles_path.display())
+                })?;
+                let ext: RolesFile = serde_yaml::from_str(&raw).with_context(|| {
+                    format!("Failed to parse external roles YAML: {}", ext_roles_path.display())
+                })?;
+                for (name, policy) in ext.roles {
+                    roles.insert(name, policy);
+                }
+            }
         }
 
         Ok(Self {
             tables,
             joins,
+            roles,
             hana_sql_guide,
         })
+    }
+
+    pub fn get_role(&self, name: &str) -> Option<&RolePolicy> {
+        self.roles.get(name)
+    }
+
+    pub fn available_role_names(&self) -> Vec<String> {
+        self.roles.keys().cloned().collect()
     }
 
     pub fn get_table(&self, name: &str) -> Option<&TableMetadata> {

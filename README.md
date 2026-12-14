@@ -9,7 +9,7 @@ Ask questions in plain English using Claude Desktop, Cursor, Antigravity, or any
 - **Single standalone binary (Rust):** Zero Python/Node.js runtime dependencies and no SAP HANA Client/ODBC installation required (uses pure-Rust [`hdbconnect`](https://crates.io/crates/hdbconnect)).
 - **Curated SAP B1 Schema Metadata (YAML):** Built-in dictionary of core SAP B1 tables (`OINV`, `INV1`, `ORIN`, `ORDR`, `RDR1`, `OCRD`, `OITM`, `OITW`, `OJDT`, `JDT1`, `CUFD`, `OUTB`, etc.) plus standard join patterns and HANA SQL rules. Easily extensible via `--metadata-dir` without recompiling.
 - **Automatic UDF & UDT Discovery:** Dynamically reads `CUFD` and `OUTB` so the LLM knows your company's custom `"U_..."` fields and `"@..."` tables.
-- **Strict Read-Only SQL Guardrails:** Every query is parsed into an AST (`sqlparser-rs`) before execution—blocking all DML/DDL (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CALL`, etc.), multi-statement injections, `SELECT ... INTO`, and locking clauses, while automatically enforcing row limits and timeouts.
+- **Strict Read-Only SQL Guardrails & Role-Based Access Control:** Every query is parsed into an AST (`sqlparser-rs`) before execution—blocking all DML/DDL (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CALL`, etc.), multi-statement injections, `SELECT ... INTO`, and locking clauses, while automatically enforcing row limits, timeouts, and optional **role-based table/column allowlists & denylists** (`--role sales_rep`, `--role warehouse`, etc., defined in `metadata/roles.yaml`).
 - **Offline Mock Mode (`--mock`):** Ships with an embedded in-memory SAP B1 demo database (powered by bundled SQLite) so anyone can test and contribute without needing a live SAP HANA server.
 
 ---
@@ -96,11 +96,29 @@ cp .env.example .env
 
 ---
 
+## Role-Based Table & Column Restrictions (No HANA Views Required)
+
+You can restrict which SAP B1 tables and sensitive columns (such as `AvgPrice`, `GrossBuyPr`, `GrssProfit`, or Finance/G/L tables) an MCP client can inspect or query by passing `--role <name>` (or `B1_MCP_ROLE=<name>`):
+
+```bash
+./target/release/sap-b1-hana-mcp --mock --role sales_rep
+```
+
+Built-in roles in [`metadata/roles.yaml`](metadata/roles.yaml):
+- `sales_rep` — Sales, CRM, Customers, and Warehouse stock levels; blocks Finance/Purchasing tables (`OACT`, `OJDT`, `JDT1`, `OPOR`, `OPCH`, `OWOR`) and cost/margin columns (`AvgPrice`, `GrossBuyPr`, `GrssProfit`, `LastPurPrc`, `StockValue`).
+- `warehouse` — Inventory, Pick Lists, Deliveries, Orders, POs, and Production; blocks Finance/Invoice tables and financial/cost columns.
+- `finance` — Full read-only access across modules.
+
+When a role defines `denied_columns`, `SELECT *` / `SELECT T0.*` is automatically blocked in the SQL AST guard to prevent leaking restricted columns, and those columns are also hidden from `describe_table` and `search_b1_tables`.
+
+---
+
 ## Customizing SAP B1 Metadata (No Rust Required!)
 
 All SAP B1 domain knowledge lives in [`metadata/`](metadata/):
 - `metadata/tables.yaml` — Table & column descriptions, primary keys, and B1 gotchas
 - `metadata/joins.yaml` — Common reporting join patterns
+- `metadata/roles.yaml` — Role-based table/column access policies
 - `metadata/hana_sql_guide.md` — HANA SQL dialect rules
 
 These files are embedded into the binary at compile time, and you can override or extend them at runtime by passing `--metadata-dir /path/to/your/metadata` (or setting `B1_MCP_METADATA_DIR`).

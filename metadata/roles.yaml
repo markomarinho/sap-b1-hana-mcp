@@ -1,0 +1,104 @@
+# Role-Based Read-Only Access Profiles for SAP Business One
+# Contributors & Admins: Customize or add roles here (or override via --metadata-dir).
+# Activate a role with: sap-b1-hana-mcp --role sales_rep (or B1_MCP_ROLE=sales_rep)
+#
+# Rules:
+# - allowed_tables: If non-empty, ONLY these tables may be queried or inspected.
+# - denied_tables: Tables explicitly blocked (takes precedence over allowed_tables).
+# - denied_columns: Case-insensitive column names blocked everywhere in SQL and hidden in describe_table.
+#   NOTE: Any role with denied_columns automatically blocks `SELECT *` / `SELECT T0.*` to prevent column leaks.
+# - allow_select_star: Explicitly allow/disallow `SELECT *` (defaults to true when denied_columns is empty).
+
+roles:
+  sales_rep:
+    description: >
+      Sales representative role: read access to Sales, CRM, Customers, and Warehouse stock levels,
+      with purchasing, finance/G/L, and item cost/margin columns hidden.
+    allowed_tables:
+      - OQUT
+      - QUT1
+      - ORDR
+      - RDR1
+      - ODLN
+      - DLN1
+      - OINV
+      - INV1
+      - ORIN
+      - RIN1
+      - OCRD
+      - CRD1
+      - OCRG
+      - OSLP
+      - OITM
+      - OITB
+      - OITW
+      - OWHS
+      - ORCT
+      - OCLG
+      - CUFD
+      - OUTB
+    denied_tables:
+      - OACT
+      - OJDT
+      - JDT1
+      - OPOR
+      - POR1
+      - OPCH
+      - PCH1
+      - OWOR
+    denied_columns:
+      - AvgPrice
+      - GrossBuyPr
+      - GrssProfit
+      - LastPurPrc
+      - StockValue
+    allow_select_star: false
+
+  warehouse:
+    description: >
+      Warehouse / logistics role: read access to Inventory, Pick Lists, Deliveries, Sales Orders,
+      Purchase Orders, and Production Orders, with financial/margin/pricing data restricted.
+    allowed_tables:
+      - OITM
+      - OITB
+      - OITW
+      - OWHS
+      - OPKL
+      - PKL1
+      - ORDR
+      - RDR1
+      - ODLN
+      - DLN1
+      - OPOR
+      - POR1
+      - OWOR
+      - OCRD
+      - CRD1
+      - CUFD
+    denied_tables:
+      - OACT
+      - OJDT
+      - JDT1
+      - OINV
+      - INV1
+      - ORIN
+      - RIN1
+      - OPCH
+      - PCH1
+      - ORCT
+      - RCT1
+    denied_columns:
+      - AvgPrice
+      - GrossBuyPr
+      - GrssProfit
+      - Balance
+      - CreditLine
+    allow_select_star: false
+
+  finance:
+    description: >
+      Finance & Accounting role: read access across Finance, Banking, Sales, Purchasing, and Business Partners.
+    allowed_tables: []
+    denied_tables: []
+    denied_columns: []
+    allow_select_star: true

@@ -1,6 +1,12 @@
-use sqlparser::ast::{Expr, LimitClause, SetExpr, Statement, TopQuantity, Value};
+use crate::metadata::RolePolicy;
+use sqlparser::ast::{
+    Expr, LimitClause, ObjectName, Query, SelectItem, SetExpr, Statement, TopQuantity, Value,
+    Visit, Visitor,
+};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+use std::collections::HashSet;
+use std::ops::ControlFlow;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -19,6 +25,15 @@ pub enum SqlGuardError {
 
     #[error("Query contains a disallowed clause: {0}")]
     DisallowedClause(String),
+
+    #[error("Access denied by active role: table '{0}' is not permitted")]
+    DisallowedTable(String),
+
+    #[error("Access denied by active role: column '{0}' is restricted")]
+    DisallowedColumn(String),
+
+    #[error("Access denied by active role: SELECT * / table.* is not allowed when column restrictions are active; please select explicit columns")]
+    WildcardNotAllowed,
 }
 
 #[derive(Debug, Clone)]
@@ -28,9 +43,14 @@ pub struct ValidatedSql {
     pub was_rewritten: bool,
 }
 
-/// Validates that `raw_sql` is a single, read-only SELECT / WITH...SELECT statement
+/// Validates that `raw_sql` is a single, read-only SELECT / WITH...SELECT statement,
+/// enforces optional role-based table/column restrictions across the full AST,
 /// and ensures a row limit no larger than `max_rows` is enforced.
-pub fn validate_and_limit(raw_sql: &str, max_rows: usize) -> Result<ValidatedSql, SqlGuardError> {
+pub fn validate_and_limit(
+    raw_sql: &str,
+    max_rows: usize,
+    policy: Option<&RolePolicy>,
+) -> Result<ValidatedSql, SqlGuardError> {
     let trimmed = raw_sql.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
         return Err(SqlGuardError::EmptyQuery);
@@ -66,6 +86,11 @@ pub fn validate_and_limit(raw_sql: &str, max_rows: usize) -> Result<ValidatedSql
 
     // Disallow SELECT ... INTO (creates tables / writes data)
     check_set_expr_safe(&query.body)?;
+
+    // Enforce optional role-based table, column, and wildcard restrictions across the full AST
+    if let Some(role_policy) = policy {
+        enforce_role_policy(&query, role_policy)?;
+    }
 
     // Enforce max_rows: handle HANA `SELECT TOP N` (cannot combine TOP and LIMIT in SAP HANA!)
     let mut was_rewritten = false;
@@ -139,6 +164,122 @@ pub fn validate_and_limit(raw_sql: &str, max_rows: usize) -> Result<ValidatedSql
         limit_applied: effective_limit,
         was_rewritten,
     })
+}
+
+fn enforce_role_policy(query: &Query, policy: &RolePolicy) -> Result<(), SqlGuardError> {
+    // 1. Collect CTE names so references to CTEs are not treated as physical DB tables
+    let mut cte_names = HashSet::new();
+    collect_cte_names(query, &mut cte_names);
+
+    // 2. Walk the entire AST checking relations, expressions, and wildcard projections
+    struct PolicyVisitor<'a> {
+        policy: &'a RolePolicy,
+        cte_names: &'a HashSet<String>,
+    }
+
+    impl<'a> Visitor for PolicyVisitor<'a> {
+        type Break = SqlGuardError;
+
+        fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+            if let Some(last_part) = relation.0.last() {
+                let raw_name = last_part
+                    .as_ident()
+                    .map(|i| i.value.clone())
+                    .unwrap_or_else(|| last_part.to_string().trim_matches('"').to_string());
+                let upper = raw_name.to_uppercase();
+                if !self.cte_names.contains(&upper) && !self.policy.is_table_allowed(&raw_name) {
+                    return ControlFlow::Break(SqlGuardError::DisallowedTable(raw_name));
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            match expr {
+                Expr::Identifier(ident) => {
+                    if self.policy.is_column_denied(&ident.value) {
+                        return ControlFlow::Break(SqlGuardError::DisallowedColumn(
+                            ident.value.clone(),
+                        ));
+                    }
+                }
+                Expr::CompoundIdentifier(idents) => {
+                    if let Some(col) = idents.last() {
+                        if self.policy.is_column_denied(&col.value) {
+                            return ControlFlow::Break(SqlGuardError::DisallowedColumn(
+                                col.value.clone(),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<Self::Break> {
+            if !self.policy.allows_wildcard() {
+                if let Err(err) = check_no_wildcards(&q.body) {
+                    return ControlFlow::Break(err);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut visitor = PolicyVisitor {
+        policy,
+        cte_names: &cte_names,
+    };
+
+    if let ControlFlow::Break(err) = query.visit(&mut visitor) {
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+fn collect_cte_names(query: &Query, out: &mut HashSet<String>) {
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            out.insert(cte.alias.name.value.to_uppercase());
+            collect_cte_names(&cte.query, out);
+        }
+    }
+    collect_cte_names_in_set_expr(&query.body, out);
+}
+
+fn collect_cte_names_in_set_expr(body: &SetExpr, out: &mut HashSet<String>) {
+    match body {
+        SetExpr::Query(q) => collect_cte_names(q, out),
+        SetExpr::SetOperation { left, right, .. } => {
+            collect_cte_names_in_set_expr(left, out);
+            collect_cte_names_in_set_expr(right, out);
+        }
+        _ => {}
+    }
+}
+
+fn check_no_wildcards(body: &SetExpr) -> Result<(), SqlGuardError> {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &select.projection {
+                match item {
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                        return Err(SqlGuardError::WildcardNotAllowed);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        SetExpr::Query(q) => check_no_wildcards(&q.body),
+        SetExpr::SetOperation { left, right, .. } => {
+            check_no_wildcards(left)?;
+            check_no_wildcards(right)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn cap_select_top(body: &mut SetExpr, max_rows: usize, was_rewritten: &mut bool) -> Option<usize> {
@@ -224,10 +365,12 @@ fn statement_kind(stmt: &Statement) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata::B1Metadata;
 
     #[test]
     fn allows_select_and_injects_limit() {
-        let res = validate_and_limit(r#"SELECT "DocNum", "CardName" FROM "OINV""#, 100).unwrap();
+        let res =
+            validate_and_limit(r#"SELECT "DocNum", "CardName" FROM "OINV""#, 100, None).unwrap();
         assert!(res.was_rewritten);
         assert_eq!(res.limit_applied, 100);
         assert!(res.sql.to_uppercase().contains("LIMIT 100"));
@@ -236,7 +379,7 @@ mod tests {
     #[test]
     fn preserves_smaller_limit() {
         let res =
-            validate_and_limit(r#"SELECT "DocNum" FROM "OINV" LIMIT 10"#, 200).unwrap();
+            validate_and_limit(r#"SELECT "DocNum" FROM "OINV" LIMIT 10"#, 200, None).unwrap();
         assert!(!res.was_rewritten);
         assert_eq!(res.limit_applied, 10);
     }
@@ -244,7 +387,7 @@ mod tests {
     #[test]
     fn caps_excessive_limit() {
         let res =
-            validate_and_limit(r#"SELECT "DocNum" FROM "OINV" LIMIT 50000"#, 200).unwrap();
+            validate_and_limit(r#"SELECT "DocNum" FROM "OINV" LIMIT 50000"#, 200, None).unwrap();
         assert!(res.was_rewritten);
         assert_eq!(res.limit_applied, 200);
         assert!(res.sql.contains("LIMIT 200"));
@@ -258,36 +401,39 @@ mod tests {
             )
             SELECT "CardCode", SUM("DocTotal") AS "Total" FROM Sales GROUP BY "CardCode"
         "#;
-        let res = validate_and_limit(sql, 50).unwrap();
+        let res = validate_and_limit(sql, 50, None).unwrap();
         assert_eq!(res.limit_applied, 50);
     }
 
     #[test]
     fn blocks_dml_and_ddl() {
-        assert!(validate_and_limit(r#"DELETE FROM "OINV""#, 100).is_err());
-        assert!(validate_and_limit(r#"UPDATE "OCRD" SET "Balance" = 0"#, 100).is_err());
-        assert!(validate_and_limit(r#"DROP TABLE "OINV""#, 100).is_err());
-        assert!(validate_and_limit(r#"INSERT INTO "OCRD" VALUES ('C1')"#, 100).is_err());
-        assert!(validate_and_limit(r#"CALL MY_PROC()"#, 100).is_err());
+        assert!(validate_and_limit(r#"DELETE FROM "OINV""#, 100, None).is_err());
+        assert!(validate_and_limit(r#"UPDATE "OCRD" SET "Balance" = 0"#, 100, None).is_err());
+        assert!(validate_and_limit(r#"DROP TABLE "OINV""#, 100, None).is_err());
+        assert!(validate_and_limit(r#"INSERT INTO "OCRD" VALUES ('C1')"#, 100, None).is_err());
+        assert!(validate_and_limit(r#"CALL MY_PROC()"#, 100, None).is_err());
     }
 
     #[test]
     fn blocks_multi_statement_injection() {
         let sql = r#"SELECT 1 FROM "OINV"; DROP TABLE "OINV""#;
-        assert!(validate_and_limit(sql, 100).is_err());
+        assert!(validate_and_limit(sql, 100, None).is_err());
     }
 
     #[test]
     fn handles_hana_select_top_without_appending_limit() {
-        let res =
-            validate_and_limit(r#"SELECT TOP 25 "DocNum" FROM "ORCT" WHERE "Canceled" = 'N'"#, 200)
-                .unwrap();
+        let res = validate_and_limit(
+            r#"SELECT TOP 25 "DocNum" FROM "ORCT" WHERE "Canceled" = 'N'"#,
+            200,
+            None,
+        )
+        .unwrap();
         assert!(!res.was_rewritten);
         assert_eq!(res.limit_applied, 25);
         assert!(!res.sql.to_uppercase().contains("LIMIT"));
 
         let capped =
-            validate_and_limit(r#"SELECT TOP 5000 "DocNum" FROM "ORCT""#, 200).unwrap();
+            validate_and_limit(r#"SELECT TOP 5000 "DocNum" FROM "ORCT""#, 200, None).unwrap();
         assert!(capped.was_rewritten);
         assert_eq!(capped.limit_applied, 200);
         assert!(capped.sql.contains("TOP 200"));
@@ -296,7 +442,65 @@ mod tests {
 
     #[test]
     fn blocks_comment_obfuscated_writes() {
-        assert!(validate_and_limit(r#"/* benign */ DELETE FROM "OCRD""#, 100).is_err());
-        assert!(validate_and_limit("SELECT 1 FROM \"OINV\"; -- comment\nDROP TABLE \"OINV\"", 100).is_err());
+        assert!(validate_and_limit(r#"/* benign */ DELETE FROM "OCRD""#, 100, None).is_err());
+        assert!(validate_and_limit(
+            "SELECT 1 FROM \"OINV\"; -- comment\nDROP TABLE \"OINV\"",
+            100,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn enforces_role_table_column_and_wildcard_policies() {
+        let meta = B1Metadata::load(None).unwrap();
+        let sales_rep = meta.get_role("sales_rep").expect("sales_rep role exists");
+
+        // Allowed sales query with explicit columns + CTE works
+        let ok_sql = r#"
+            WITH TopSales AS (
+                SELECT T0."CardCode", T0."DocTotal" FROM "OINV" T0 WHERE T0."CANCELED" = 'N'
+            )
+            SELECT "CardCode", SUM("DocTotal") AS "Total" FROM TopSales GROUP BY "CardCode"
+        "#;
+        assert!(validate_and_limit(ok_sql, 100, Some(sales_rep)).is_ok());
+
+        // Denied finance table blocked (direct & inside subquery)
+        assert!(matches!(
+            validate_and_limit(r#"SELECT "AcctCode" FROM "OACT""#, 100, Some(sales_rep)),
+            Err(SqlGuardError::DisallowedTable(_))
+        ));
+        assert!(matches!(
+            validate_and_limit(
+                r#"SELECT "CardCode" FROM "OCRD" WHERE "CardCode" IN (SELECT "ShortName" FROM "JDT1")"#,
+                100,
+                Some(sales_rep)
+            ),
+            Err(SqlGuardError::DisallowedTable(_))
+        ));
+
+        // Denied cost/margin column blocked even inside expressions or WHERE
+        assert!(matches!(
+            validate_and_limit(r#"SELECT "ItemCode", "AvgPrice" FROM "OITM""#, 100, Some(sales_rep)),
+            Err(SqlGuardError::DisallowedColumn(_))
+        ));
+        assert!(matches!(
+            validate_and_limit(
+                r#"SELECT T0."ItemCode", (T0."LineTotal" - T0."GrossBuyPr" * T0."Quantity") FROM "RDR1" T0"#,
+                100,
+                Some(sales_rep)
+            ),
+            Err(SqlGuardError::DisallowedColumn(_))
+        ));
+
+        // SELECT * and SELECT T0.* blocked when column restrictions are active
+        assert!(matches!(
+            validate_and_limit(r#"SELECT * FROM "OITM""#, 100, Some(sales_rep)),
+            Err(SqlGuardError::WildcardNotAllowed)
+        ));
+        assert!(matches!(
+            validate_and_limit(r#"SELECT T0.* FROM "OINV" T0"#, 100, Some(sales_rep)),
+            Err(SqlGuardError::WildcardNotAllowed)
+        ));
     }
 }

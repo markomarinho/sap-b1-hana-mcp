@@ -36,9 +36,13 @@ pub struct Config {
     #[arg(long, env = "HANA_TLS", default_value_t = false)]
     pub hana_tls: bool,
 
-    /// Optional directory containing custom/override tables.yaml, joins.yaml, and hana_sql_guide.md
+    /// Optional directory containing custom/override tables.yaml, joins.yaml, roles.yaml, and hana_sql_guide.md
     #[arg(long, env = "B1_MCP_METADATA_DIR")]
     pub metadata_dir: Option<PathBuf>,
+
+    /// Optional access-control role name from roles.yaml (e.g., sales_rep, warehouse, finance)
+    #[arg(long, env = "B1_MCP_ROLE")]
+    pub role: Option<String>,
 
     /// Maximum rows returned per query (enforced automatically by the SQL guard)
     #[arg(long, env = "B1_MCP_MAX_ROWS", default_value_t = 200)]

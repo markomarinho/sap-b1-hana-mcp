@@ -34,6 +34,27 @@ async fn main() -> Result<()> {
     let config = Config::parse();
     let metadata = Arc::new(B1Metadata::load(config.metadata_dir.as_deref())?);
 
+    let active_role = match config.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(role_name) => {
+            let policy = metadata.get_role(role_name).cloned().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unknown role '{}'. Available roles: {}",
+                    role_name,
+                    metadata.available_role_names().join(", ")
+                )
+            })?;
+            tracing::info!(
+                role = %role_name,
+                allowed_tables = policy.allowed_tables.len(),
+                denied_tables = policy.denied_tables.len(),
+                denied_columns = policy.denied_columns.len(),
+                "Role-based access policy enabled"
+            );
+            Some((role_name.to_string(), policy))
+        }
+        None => None,
+    };
+
     let backend: Arc<dyn DatabaseBackend> = if config.mock {
         tracing::info!(
             schema = %config.hana_schema,
@@ -51,7 +72,7 @@ async fn main() -> Result<()> {
         Arc::new(HanaBackend::new(&config)?)
     };
 
-    let server = SapB1McpServer::new(backend, metadata, config.max_rows);
+    let server = SapB1McpServer::new(backend, metadata, config.max_rows, active_role);
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
 
