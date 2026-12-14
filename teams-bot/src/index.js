@@ -12,6 +12,10 @@ import { UserRoleResolver } from "./userRoles.js";
 const PORT = Number.parseInt(process.env.PORT || "3978", 10);
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const GEMINI_FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
 const MCP_BIN_PATH = process.env.MCP_BIN_PATH || "../target/release/sap-b1-hana-mcp";
 const MCP_WORKDIR = process.env.MCP_WORKDIR || "..";
 const MCP_MOCK = process.env.MCP_MOCK === "true";
@@ -33,6 +37,7 @@ const mcpPool = new McpPool({
 const agent = new GeminiSapAgent({
   apiKey: GEMINI_API_KEY,
   model: GEMINI_MODEL,
+  fallbackModels: GEMINI_FALLBACK_MODELS,
   mcpPool,
   language: BOT_LANGUAGE,
   showSqlInReply: SHOW_SQL_IN_REPLY,

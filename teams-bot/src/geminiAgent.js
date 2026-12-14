@@ -58,22 +58,67 @@ export function mcpToolsToGeminiDeclarations(mcpTools) {
 
 export class GeminiSapAgent {
   /**
-   * @param {{ apiKey: string, model: string, mcpPool: import('./mcpPool.js').McpPool, language?: string, showSqlInReply?: boolean }} options
+   * @param {{
+   *   apiKey: string,
+   *   model: string,
+   *   fallbackModels?: string[],
+   *   mcpPool: import('./mcpPool.js').McpPool,
+   *   language?: string,
+   *   showSqlInReply?: boolean
+   * }} options
    */
   constructor({
     apiKey,
     model = "gemini-3.5-flash-lite",
+    fallbackModels = [],
     mcpPool,
     language = "auto",
     showSqlInReply = false,
   }) {
     this.ai = new GoogleGenAI({ apiKey });
     this.model = model;
+    this.fallbackModels = fallbackModels.filter((m) => m && m !== model);
     this.mcpPool = mcpPool;
     this.language = language;
     this.showSqlInReply = showSqlInReply;
     /** @type {Map<string, { updatedAt: number, contents: any[] }>} */
     this.conversations = new Map();
+  }
+
+  #isTransientError(err) {
+    const status = err?.status || err?.code;
+    const msg = String(err?.message || err || "");
+    return (
+      status === 503 ||
+      status === 429 ||
+      status === 500 ||
+      /\b(503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|overloaded|high demand)\b/i.test(msg)
+    );
+  }
+
+  async #generateWithFallback({ contents, config }) {
+    const candidates = [this.model, ...this.fallbackModels];
+    let lastErr;
+    for (let i = 0; i < candidates.length; i++) {
+      const m = candidates[i];
+      try {
+        return await this.ai.models.generateContent({
+          model: m,
+          contents,
+          config,
+        });
+      } catch (err) {
+        lastErr = err;
+        if (this.#isTransientError(err) && i < candidates.length - 1) {
+          console.warn(
+            `[teams-bot] Model '${m}' transient error (${err?.status || "unknown"}), falling back to '${candidates[i + 1]}'`,
+          );
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   }
 
   resetConversation(conversationId) {
@@ -137,8 +182,7 @@ export class GeminiSapAgent {
     const toolCallsUsed = [];
 
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-      const response = await this.ai.models.generateContent({
-        model: this.model,
+      const response = await this.#generateWithFallback({
         contents,
         config: {
           systemInstruction,
@@ -209,8 +253,7 @@ export class GeminiSapAgent {
     }
 
     // Fallback: if max tool rounds reached after retrieving data, ask Gemini to summarize without tools
-    const finalResp = await this.ai.models.generateContent({
-      model: this.model,
+    const finalResp = await this.#generateWithFallback({
       contents: [
         ...contents,
         {
