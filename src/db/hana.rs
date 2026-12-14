@@ -55,7 +55,7 @@ impl HanaBackend {
         let handle = tokio::task::spawn_blocking(move || {
             let conn = Connection::new(params).context("Failed to connect to SAP HANA")?;
             let set_schema_sql = format!(r#"SET SCHEMA "{}""#, schema);
-            conn.dml(&set_schema_sql)
+            conn.exec(&set_schema_sql)
                 .with_context(|| format!("Failed to set HANA schema to {}", schema))?;
             f(conn, schema)
         });
@@ -117,9 +117,10 @@ impl DatabaseBackend for HanaBackend {
     async fn list_tables(&self, filter: Option<&str>, limit: usize) -> Result<Vec<TableSummary>> {
         let filter = filter.map(|s| s.to_uppercase());
         self.run_blocking(move |conn, schema| {
+            // Query SYS.TABLES (readable without CATALOG READ privilege, unlike SYS.M_TABLES)
             let mut stmt = conn.prepare(
                 r#"
-                SELECT "TABLE_NAME", "TABLE_TYPE", "RECORD_COUNT"
+                SELECT "TABLE_NAME", "TABLE_TYPE"
                 FROM "SYS"."TABLES"
                 WHERE "SCHEMA_NAME" = ?
                   AND (? = '' OR UPPER("TABLE_NAME") LIKE '%' || ? || '%')
@@ -129,18 +130,20 @@ impl DatabaseBackend for HanaBackend {
             )?;
             let f = filter.unwrap_or_default();
             let rs = stmt
-                .execute(&(schema, f.clone(), f, limit as i64))?
+                .execute(&(schema, f.clone(), f, limit as i64))
+                .with_context(|| {
+                    "Unable to query SYS.TABLES (this HANA user may lack catalog privileges; use search_b1_tables and list_udts instead)"
+                })?
                 .into_result_set()?;
             let mut out = Vec::new();
             for row_res in rs {
                 let mut row = row_res?;
                 let table_name: String = row.next_value().unwrap().try_into()?;
                 let table_type: String = row.next_value().unwrap().try_into()?;
-                let record_count: Option<i64> = row.next_value().unwrap().try_into().ok();
                 out.push(TableSummary {
                     table_name,
                     table_type,
-                    record_count,
+                    record_count: None,
                 });
             }
             Ok(out)
@@ -152,37 +155,65 @@ impl DatabaseBackend for HanaBackend {
         validate_identifier(table_name)?;
         let table_upper = table_name.to_uppercase();
         self.run_blocking(move |conn, schema| {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT "COLUMN_NAME", "DATA_TYPE_NAME", "LENGTH", "IS_NULLABLE", "COMMENTS"
-                FROM "SYS"."TABLE_COLUMNS"
-                WHERE "SCHEMA_NAME" = ?
-                  AND UPPER("TABLE_NAME") = ?
-                ORDER BY "POSITION"
-                "#,
-            )?;
-            let rs = stmt.execute(&(schema, table_upper))?.into_result_set()?;
-            let mut cols = Vec::new();
-            for row_res in rs {
-                let mut row = row_res?;
-                let column_name: String = row.next_value().unwrap().try_into()?;
-                let data_type: String = row.next_value().unwrap().try_into()?;
-                let length: Option<i64> = row.next_value().unwrap().try_into().ok();
-                let nullable_str: String = row
-                    .next_value()
-                    .unwrap()
-                    .try_into()
-                    .unwrap_or_else(|_| "TRUE".to_string());
-                let comments: Option<String> = row.next_value().unwrap().try_into().ok();
-                cols.push(ColumnInfo {
-                    column_name,
-                    data_type,
-                    length,
-                    is_nullable: nullable_str.eq_ignore_ascii_case("TRUE"),
-                    comments,
-                });
+            // Try SYS.TABLE_COLUMNS first; if the HANA user lacks catalog privileges,
+            // fall back to zero-row result-set metadata (works for any user with SELECT on the table).
+            let sys_attempt = (|| -> Result<Vec<ColumnInfo>> {
+                let mut stmt = conn.prepare(
+                    r#"
+                    SELECT "COLUMN_NAME", "DATA_TYPE_NAME", "LENGTH", "IS_NULLABLE", "COMMENTS"
+                    FROM "SYS"."TABLE_COLUMNS"
+                    WHERE "SCHEMA_NAME" = ?
+                      AND UPPER("TABLE_NAME") = ?
+                    ORDER BY "POSITION"
+                    "#,
+                )?;
+                let rs = stmt
+                    .execute(&(schema, table_upper.clone()))?
+                    .into_result_set()?;
+                let mut cols = Vec::new();
+                for row_res in rs {
+                    let mut row = row_res?;
+                    let column_name: String = row.next_value().unwrap().try_into()?;
+                    let data_type: String = row.next_value().unwrap().try_into()?;
+                    let length: Option<i64> = row.next_value().unwrap().try_into().ok();
+                    let nullable_str: String = row
+                        .next_value()
+                        .unwrap()
+                        .try_into()
+                        .unwrap_or_else(|_| "TRUE".to_string());
+                    let comments: Option<String> = row.next_value().unwrap().try_into().ok();
+                    cols.push(ColumnInfo {
+                        column_name,
+                        data_type,
+                        length,
+                        is_nullable: nullable_str.eq_ignore_ascii_case("TRUE"),
+                        comments,
+                    });
+                }
+                Ok(cols)
+            })();
+
+            match sys_attempt {
+                Ok(cols) if !cols.is_empty() => Ok(cols),
+                _ => {
+                    let probe_sql = format!(r#"SELECT * FROM "{}" WHERE 1 = 0"#, table_upper);
+                    let rs = conn.query(&probe_sql).with_context(|| {
+                        format!("Failed to inspect columns for table '{}'", table_upper)
+                    })?;
+                    let cols = rs
+                        .metadata()
+                        .iter()
+                        .map(|field| ColumnInfo {
+                            column_name: field.columnname().to_string(),
+                            data_type: format!("{:?}", field.type_id()),
+                            length: None,
+                            is_nullable: field.is_nullable(),
+                            comments: None,
+                        })
+                        .collect();
+                    Ok(cols)
+                }
             }
-            Ok(cols)
         })
         .await
     }
