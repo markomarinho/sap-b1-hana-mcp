@@ -1,13 +1,14 @@
 {
-  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.17/MicrosoftTeams.schema.json",
-  "manifestVersion": "1.17",
+  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.25/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.25",
+  "supportsChannelFeatures": "tier1",
   "version": "1.0.0",
   "id": "{{MICROSOFT_APP_ID}}",
   "developer": {
     "name": "Your Organization",
     "websiteUrl": "https://your-bot-domain.example.com",
-    "privacyUrl": "https://your-bot-domain.example.com/privacy",
-    "termsOfUseUrl": "https://your-bot-domain.example.com/terms"
+    "privacyUrl": "https://your-bot-domain.example.com",
+    "termsOfUseUrl": "https://your-bot-domain.example.com"
   },
   "name": {
     "short": "SAP B1 Assistant",
@@ -27,17 +28,7 @@
       "botId": "{{MICROSOFT_APP_ID}}",
       "scopes": ["personal", "team", "groupChat"],
       "isNotificationOnly": false,
-      "supportsFiles": false,
-      "commandLists": [
-        {
-          "scopes": ["personal", "team", "groupChat"],
-          "commands": [
-            { "title": "/whoami", "description": "Show your assigned SAP B1 access role" },
-            { "title": "/reset", "description": "Clear conversation history" },
-            { "title": "/help", "description": "Show example questions and commands" }
-          ]
-        }
-      ]
+      "supportsFiles": false
     }
   ],
   "permissions": ["identity", "messageTeamMembers"],

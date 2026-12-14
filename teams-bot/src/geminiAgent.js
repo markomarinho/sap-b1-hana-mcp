@@ -1,6 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 
-const MAX_TOOL_ROUNDS = 8;
+const MAX_TOOL_ROUNDS = 12;
 const MAX_HISTORY_TURNS = 6;
 const HISTORY_TTL_MS = 30 * 60 * 1000;
 
@@ -58,12 +58,20 @@ export function mcpToolsToGeminiDeclarations(mcpTools) {
 
 export class GeminiSapAgent {
   /**
-   * @param {{ apiKey: string, model: string, mcpPool: import('./mcpPool.js').McpPool }} options
+   * @param {{ apiKey: string, model: string, mcpPool: import('./mcpPool.js').McpPool, language?: string, showSqlInReply?: boolean }} options
    */
-  constructor({ apiKey, model = "gemini-2.5-flash", mcpPool }) {
+  constructor({
+    apiKey,
+    model = "gemini-3.5-flash-lite",
+    mcpPool,
+    language = "auto",
+    showSqlInReply = false,
+  }) {
     this.ai = new GoogleGenAI({ apiKey });
     this.model = model;
     this.mcpPool = mcpPool;
+    this.language = language;
+    this.showSqlInReply = showSqlInReply;
     /** @type {Map<string, { updatedAt: number, contents: any[] }>} */
     this.conversations = new Map();
   }
@@ -95,11 +103,24 @@ export class GeminiSapAgent {
     const session = await this.mcpPool.getSession(role);
     const functionDeclarations = mcpToolsToGeminiDeclarations(session.tools);
 
+    const languageRule =
+      this.language.toLowerCase() === "pt-pt"
+        ? "Respond in natural European Portuguese (Português Europeu, PT-PT) using standard SAP B1 Portugal terminology (e.g., faturas, notas de crédito, encomendas, guias de remessa, clientes, fornecedores, artigos, stock, valor em dívida). Never use Brazilian Portuguese terms."
+        : this.language !== "auto"
+          ? `Respond in ${this.language}.`
+          : "Answer clearly and concisely in the same language the user asked in (if Portuguese, use European Portuguese / PT-PT).";
+
+    const sqlVisibilityRule = this.showSqlInReply
+      ? ""
+      : "Do NOT show raw SQL queries or SQL code blocks in your reply unless the user explicitly asks to see the SQL.";
+
     const systemInstruction = [
       "You are an expert SAP Business One on SAP HANA assistant replying inside Microsoft Teams.",
-      "Answer clearly and concisely in the same language the user asked in (Portuguese, English, Spanish, etc.).",
+      languageRule,
+      sqlVisibilityRule,
       "Always format tabular results cleanly using Markdown tables when appropriate, and round monetary amounts to 2 decimals.",
       "Never fabricate numbers—always query SAP B1 via the provided MCP tools.",
+      "Once run_query returns the rows needed to answer the user's question, stop calling tools immediately and present the formatted answer.",
       "If a table or column is blocked by the user's role, politely explain that their role does not have access to that data.",
       session.instructions ? `\nMCP Server Instructions:\n${session.instructions}` : "",
     ]
@@ -149,13 +170,15 @@ export class GeminiSapAgent {
       for (const call of fnCalls) {
         toolCallsUsed.push(call.name);
         let resultText;
+        let isError = false;
         try {
           const mcpResult = await this.mcpPool.callTool(role, call.name, call.args || {});
+          isError = Boolean(mcpResult.isError);
           resultText = (mcpResult.content || [])
             .map((c) => (c.type === "text" ? c.text : JSON.stringify(c)))
             .join("\n");
 
-          if (call.name === "run_query" && !mcpResult.isError) {
+          if (call.name === "run_query" && !isError) {
             try {
               const parsed = JSON.parse(resultText);
               if (parsed.executed_sql) lastExecutedSql = parsed.executed_sql;
@@ -164,13 +187,19 @@ export class GeminiSapAgent {
             }
           }
         } catch (err) {
+          isError = true;
           resultText = `Tool error (${call.name}): ${err?.message || String(err)}`;
         }
 
+        console.log(
+          `[teams-bot] round=${round + 1} tool=${call.name} isError=${isError} chars=${resultText.length}`,
+        );
+
         toolResponseParts.push({
           functionResponse: {
+            ...(call.id ? { id: call.id } : {}),
             name: call.name,
-            response: { result: resultText },
+            response: isError ? { error: resultText } : { result: resultText },
           },
         });
       }
@@ -178,9 +207,31 @@ export class GeminiSapAgent {
       contents.push({ role: "user", parts: toolResponseParts });
     }
 
+    // Fallback: if max tool rounds reached after retrieving data, ask Gemini to summarize without tools
+    const finalResp = await this.ai.models.generateContent({
+      model: this.model,
+      contents: [
+        ...contents,
+        {
+          role: "user",
+          parts: [
+            {
+              text: "Please provide the best final answer now using the data already retrieved above.",
+            },
+          ],
+        },
+      ],
+      config: {
+        systemInstruction,
+        temperature: 0.1,
+      },
+    });
+    const answer =
+      finalResp.text?.trim() ||
+      "I hit the maximum number of query steps while trying to answer your question. Please try narrowing it down.";
+    this.#saveHistory(conversationId, contents);
     return {
-      answer:
-        "I hit the maximum number of query steps while trying to answer your question. Please try narrowing it down.",
+      answer,
       executedSql: lastExecutedSql,
       toolCalls: toolCallsUsed,
       role,

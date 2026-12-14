@@ -11,12 +11,13 @@ import { UserRoleResolver } from "./userRoles.js";
 
 const PORT = Number.parseInt(process.env.PORT || "3978", 10);
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 const MCP_BIN_PATH = process.env.MCP_BIN_PATH || "../target/release/sap-b1-hana-mcp";
 const MCP_WORKDIR = process.env.MCP_WORKDIR || "..";
 const MCP_MOCK = process.env.MCP_MOCK === "true";
 const USER_ROLES_FILE = process.env.USER_ROLES_FILE || "./user_roles.yaml";
-const SHOW_SQL_IN_REPLY = process.env.SHOW_SQL_IN_REPLY !== "false";
+const SHOW_SQL_IN_REPLY = process.env.SHOW_SQL_IN_REPLY === "true";
+const BOT_LANGUAGE = process.env.BOT_LANGUAGE || "auto";
 const ENABLE_LOCAL_CHAT_API = process.env.ENABLE_LOCAL_CHAT_API === "true";
 
 if (!GEMINI_API_KEY) {
@@ -33,6 +34,8 @@ const agent = new GeminiSapAgent({
   apiKey: GEMINI_API_KEY,
   model: GEMINI_MODEL,
   mcpPool,
+  language: BOT_LANGUAGE,
+  showSqlInReply: SHOW_SQL_IN_REPLY,
 });
 const bot = new SapB1TeamsBot({
   agent,
@@ -67,7 +70,23 @@ app.get("/health", (_req, res) => {
 
 // Standard Azure Bot Service / Microsoft Teams webhook endpoint
 app.post("/api/messages", async (req, res) => {
-  await adapter.process(req, res, (context) => bot.run(context));
+  const started = Date.now();
+  const actType = req.body?.type || "unknown";
+  const channel = req.body?.channelId || "unknown";
+  console.log(`[teams-bot] POST /api/messages type=${actType} channel=${channel}`);
+  res.on("finish", () => {
+    console.log(
+      `[teams-bot] POST /api/messages -> ${res.statusCode} (${Date.now() - started}ms)`,
+    );
+  });
+  try {
+    await adapter.process(req, res, (context) => bot.run(context));
+  } catch (err) {
+    console.error("[teams-bot] adapter.process error:", err?.message || err);
+    if (!res.headersSent) {
+      res.status(err?.statusCode || 400).json({ error: err?.message || "Bot processing error" });
+    }
+  }
 });
 
 // Optional local testing endpoint (disabled by default in production)
