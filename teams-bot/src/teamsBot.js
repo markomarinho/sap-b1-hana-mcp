@@ -1,4 +1,5 @@
-import { ActivityHandler, TeamsInfo, TurnContext } from "botbuilder";
+import { ActivityHandler, CardFactory, MessageFactory, TeamsInfo, TurnContext } from "botbuilder";
+import { buildAdaptiveCardFromAnswer } from "./adaptiveCard.js";
 
 /**
  * Microsoft Teams Bot handler that maps each Teams user to their SAP B1 MCP role
@@ -76,12 +77,17 @@ export class SapB1TeamsBot extends ActivityHandler {
           question: text,
         });
 
-        let reply = result.answer;
-        if (this.showSqlInReply && result.executedSql) {
-          reply += `\n\n---\n**HANA SQL** *(role: \`${access.role || "unrestricted"}\`)*\n\`\`\`sql\n${result.executedSql}\n\`\`\``;
-        }
+        const card = buildAdaptiveCardFromAnswer(result.answer, {
+          executedSql: result.executedSql,
+          role: access.role,
+          showSqlInReply: this.showSqlInReply,
+        });
 
-        await context.sendActivity(reply);
+        if (card) {
+          await context.sendActivity(MessageFactory.attachment(CardFactory.adaptiveCard(card)));
+        } else {
+          await context.sendActivity(result.answer);
+        }
       } catch (err) {
         console.error("[teams-bot] Error answering Teams message:", err);
         await context.sendActivity(
